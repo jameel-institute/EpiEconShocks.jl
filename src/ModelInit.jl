@@ -71,22 +71,29 @@ function initial_gtap_model(datadir::String;
         hData = data, hParameters = parameters, hSets = sets,
         comMap = comm_agg, regMap = regions_agg, endMap = endow_agg);
 
-    ## generate model structure from aggregated data
+    ## generate model structure from aggregated data and store output
     mc = GTAP.generate_initial_model(
         hSets = hSets, hData = hData, hParameters = hParameters);
 
-    ## prepare and apply calibration
-    start_data = deepcopy(mc.data) # only really used to validate calibration
+    fixed_default = deepcopy(mc.fixed)
+    data_start    = deepcopy(mc.data) # only really used to validate calibration
 
+    ## prepare and apply calibration, and store output
     (; fixed_calibration,
-        data_calibration) = GTAP.generate_calibration_inputs(mc, start_data);
+        data_calibration) = GTAP.generate_calibration_inputs(mc, data_start);
 
-    mc.data = deepcopy(data_calibration)
     mc.fixed = deepcopy(fixed_calibration)
+    mc.data  = deepcopy(data_calibration)
+    
+    GTAP.run_model!(mc) # calibration
+    
+    data_calibrated = deepcopy(mc.data)
 
-    # run initial model in place
-    GTAP.run_model!(mc)
-
+    # reset model for simulation
+    mc.fixed = fixed_default               # back to the simulation list
+    GTAP.rebuild_model!(mc)                # same model, without calibration equations
+    mc.data = data_calibrated
+    
     return mc
 end
 
