@@ -5,50 +5,68 @@ using HeaderArrayFile
 using NamedArrays
 
 """
-    _apply_shocks!(data, base_data, shocks::Vector{ParameterShock})
+    _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
 
-Internal helper that applies a vector of parameter shocks to model data.
-
-Mutates `data` in place, scaling values from `base_data` according to each
-shock's scale and region-specific factors.
-
-# Arguments
-- `data`: The mutable model data dictionary to be modified
-- `base_data`: The calibrated baseline data (used as reference for scaling)
-- `shocks::Vector{ParameterShock}`: Vector of shocks to apply (may include region-specific shocks)
-
-# Details
-Applies shocks in the following order:
-1. Commodity/endowment-specific scaling (via indices and scale)
-2. Region-specific scaling (via regions and region_scale, if provided)
-
-For region-specific shocks, scaling is applied to the last dimension(s) of the
-parameter array (assumed to be regions).
+Multiply the selected elements of each shocked variable in `data` by the shock's
+`scale`, in place. `data` should start as a copy of the baseline. Warns if any
+selected element is endogenous, since shocking it only changes the solver's
+starting guess.
 """
-function _apply_shocks!(data, base_data, shocks::Vector{ParameterShock})
+function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
     for shock in shocks
-        base = base_data[shock.parameter]
+        haskey(data, shock.parameter) ||
+            throw(ArgumentError("`$(shock.parameter)` is not in the model data"))
+        target = data[shock.parameter]
+        scale = shock.scale
 
-        # First apply commodity/endowment-level shocks
-        if isnothing(shock.indices)
-            # Apply to all rows
-            data[shock.parameter] .= base .* shock.scale
-        else
-            # Normalize String to Vector{String} to preserve 2-D slice semantics
-            rows = shock.indices isa String ? [shock.indices] : shock.indices
-            regions = isa(shock.scale, NamedArray) ? names(shock.scale, 2) :
-                      1:(size(data[shock.parameter])[2])
+        # Variables with no dimensions (e.g. "pfactwld")
+        if target isa Real
+            get(fixed, shock.parameter, false) ||
+                @warn "`$(shock.parameter)` is endogenous: this shock only changes the starting guess"
+            data[shock.parameter] = target * scale
+            continue
+        end
 
-            # only 2 and 3 dim arrays are expected for now,
-            # TODO: MUST SCALE INCOMING AND OUTGOING IN TRADE
-            # CHANNELS DIFFERENTLY!! UNCLEAR WHAT IS SCALED NOW?
-            if ndims(base) == 3
-                data[shock.parameter][rows, :, regions] .= base[rows, :, regions] .*
-                                                           shock.scale
+        nd = ndims(target)
+
+        # Turn the selection into a tuple with one entry per dimension
+        sel = shock.selection
+        if !(sel isa Tuple)
+            if nd == 1
+                sel = (isnothing(sel) ? Colon() : sel,)
+            elseif nd == 2
+                sel = (isnothing(sel) ? Colon() : sel,
+                       scale isa NamedArray ? names(scale, 2) : Colon())
+            elseif isnothing(sel)
+                sel = ntuple(_ -> Colon(), nd)
             else
-                data[shock.parameter][rows, regions] .= base[rows, regions] .* shock.scale
+                throw(ArgumentError("`$(shock.parameter)` has $nd dimensions: give `selection` as a tuple with one entry per dimension"))
             end
         end
+        length(sel) == nd ||
+            throw(ArgumentError("`$(shock.parameter)` has $nd dimensions but the selection has $(length(sel)) entries"))
+
+        # Replace `:` and single names with explicit vectors of names
+        idx = ntuple(d -> sel[d] isa Colon ? names(target, d) :
+                          sel[d] isa String ? [sel[d]] : collect(sel[d]), nd)
+
+        # Match a NamedArray scale to the selection by name; check a plain array's shape
+        if scale isa NamedArray
+            ndims(scale) == nd ||
+                throw(ArgumentError("`scale` for `$(shock.parameter)` needs $nd dimensions, got $(ndims(scale))"))
+            scale = Array(scale[idx...])
+        elseif scale isa AbstractArray && !(ndims(scale) in (1, nd))
+            throw(ArgumentError("`scale` for `$(shock.parameter)` needs 1 or $nd dimensions, got $(ndims(scale))"))
+        end
+
+        # Warn if any selected element exists (not NaN) but is endogenous
+        exogenous = get(fixed, shock.parameter, false)
+        exogenous = exogenous isa Bool ? exogenous : exogenous[idx...]
+        if !all(exogenous .| isnan.(target[idx...]))
+            @warn "Some selected elements of `$(shock.parameter)` are endogenous: shocking them only changes the solver's starting guess"
+        end
+
+        target[idx...] .= target[idx...] .* scale
     end
 end
 
@@ -91,7 +109,7 @@ function shock_gtap(model::GTAP.model_container_struct,
         shocks::Vector{ParameterShock}
 )::GTAP.model_container_struct
     # make a copy of the model data; this will be modified in place later
-    mod_data = model.data
+
     mod_copy = deepcopy(model)
 
     regions = mod_copy.sets["reg"]
@@ -102,7 +120,7 @@ function shock_gtap(model::GTAP.model_container_struct,
     ev = NamedArray(zeros(length(regions), 1), (regions, [1]))
 
     # Apply all shocks to mod_copy data
-    _apply_shocks!(mod_copy.data, mod_data, shocks)
+    _apply_shocks!(mod_copy.data, mod_copy.fixed, shocks)
 
     # get new equilibrium - operates on mod copy
     GTAP.run_model!(mod_copy)

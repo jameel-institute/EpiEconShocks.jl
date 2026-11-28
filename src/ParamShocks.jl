@@ -3,69 +3,54 @@ export ParameterShock
 using NamedArrays
 
 """
-    ParameterShock
+    ParameterShock(parameter, selection, scale)
 
-A public struct encoding a perturbation to a GTAP model parameter.
-
-Supports both commodity/endowment-specific shocks and region-specific shocks.
+A multiplicative shock to a variable in `model.data`: the selected elements are
+multiplied by `scale` (a GEMPACK shock of x% is `scale = 1 + x/100`).
 
 # Fields
-- `parameter::String`: The name of the parameter in `model.data` to shock
-- `indices::Union{Nothing, String, Vector{String}}`: Row indices to apply the shock to
-  (typically commodities or endowments).
-  - `nothing`: Apply to all rows
-  - `String`: Apply to a single row
-  - `Vector{String}`: Apply to multiple rows
-- `scale::Union{Float64, Vector{Float64}, NamedArray}`: The scaling factor
-    ``> 0.0`` to apply. Pass a vector of the same length as `indices` to scale
-    each index separately. Alternatively, pass a `NamedArray` with rows
-    representing indices (sectors, endowments) and columns representing regions
-    to shock specific regions.
+- `parameter::String`: name of the variable in `model.data`, e.g. `"γ_qintva"`, `"txs"`.
+- `selection`: which elements to shock. Either
+  - a `Tuple` with one entry per dimension of the variable, each entry a name,
+    a vector of names, or `:` for the whole dimension, e.g. `(["manufac"], ["gbr"], :)`
+    for `txs[comm, source, destination]`; or
+  - the short form for 1- and 2-dimensional variables: `nothing` (all rows), a
+    name, or a vector of row names. Columns are then the regions named in
+    `scale` (if a `NamedArray`), otherwise all regions.
+- `scale`: a number (same factor for every selected element), or an array with one
+  entry per selected element. A `NamedArray` is matched to the selection by name;
+  a plain array is matched by position (a plain vector runs along the first dimension).
 
-# Constructors
-
-```julia
-# Basic constructor: commodity-specific or uniform regional scaling
-ParameterShock(parameter::String, indices, scale::Float64)
-
-# Region-specific: apply scaling to a commodity or endowment in specific regions
-ParameterShock(parameter::String, indices, scale::NamedArray)
-```
+Shocks are applied in order and multiply each other where they overlap.
 
 # Examples
-
 ```julia
-# Shock skilled and unskilled labor uniformly by 50%
-ParameterShock("qe", ["skilled labour", "unskilled labour"], 0.5)
+# UK manufacturing productivity doubles (GEMPACK: shock aoall("manufac","gbr") = 100)
+ParameterShock("γ_qintva", (["manufac"], ["gbr"]), 2.0)
 
-# Shock all rows of a parameter uniformly
-ParameterShock("qe", nothing, 0.5)
+# Export tax power on UK manufactures sent to ROW up 10%
+ParameterShock("txs", (["manufac"], ["gbr"], ["row"]), 1.1)
 
-# Apply shocks to specific commodities or endowments in specific regions
-mag = reshape([0.1, 0.2], 2, 1)
-mag = NamedArray(mag, (["skilled labour", "unskilled labour"], ["chn"]))
-ParameterShock("qpa", ["skilled labour", "unskilled labour"], mag)
+# UK population down 1%
+ParameterShock("pop", (["gbr"],), 0.99)
+
+# Short form, still supported for 1- and 2-dimensional variables
+ParameterShock("qe", ["skilled labour", "unskilled labour"], 0.9)
 ```
 """
 struct ParameterShock
     parameter::String
-    indices::Union{Nothing, String, Vector{String}}
-    scale::Union{Float64, Vector{Float64}, NamedArray}
+    selection::Union{Nothing, String, Vector{String}, Tuple}
+    scale::Union{Real, AbstractArray}
 
-    function ParameterShock(parameter, indices, scale)
-        # Validate commodity/endowment indices and scale
-        if isa(indices, Vector{String}) &&
-           (!isa(scale, Float64) && (mod(length(scale), length(indices)) > 0))
-            throw(ArgumentError(
-                "`scale` must be a scalar or a multiple of `length(indices)`"
-            ))
-        end
+    function ParameterShock(parameter, selection, scale)
         if any(scale .< 0.0)
-            throw(ArgumentError(
-                "All values of scale must be > 0.0, got $scale"
-            ))
+            throw(ArgumentError("All values of scale must be >= 0.0, got $scale"))
         end
-
-        new(parameter, indices, scale)
+        if isa(selection, Vector{String}) && !isa(scale, Real) &&
+           mod(length(scale), length(selection)) > 0
+            throw(ArgumentError("`scale` must be a scalar or a multiple of `length(selection)`"))
+        end
+        new(parameter, selection, scale)
     end
 end
