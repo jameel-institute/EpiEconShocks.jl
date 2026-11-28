@@ -84,16 +84,14 @@ function initial_gtap_model(datadir::String;
 
     mc.fixed = deepcopy(fixed_calibration)
     mc.data  = deepcopy(data_calibration)
-    
     GTAP.run_model!(mc) # calibration
+    #data_calibrated = deepcopy(mc.data)
     
-    data_calibrated = deepcopy(mc.data)
-
     # reset model for simulation
-    mc.fixed = fixed_default               # back to the simulation list
-    GTAP.rebuild_model!(mc)                # same model, without calibration equations
-    mc.data = data_calibrated
-    
+    mc.fixed = fixed_default    # back to the simulation list
+    #mc.data = data_calibrated  # redundant
+    GTAP.rebuild_model!(mc)     # same model, without calibration equations
+        
     return mc
 end
 
