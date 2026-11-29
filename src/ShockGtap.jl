@@ -8,11 +8,16 @@ using NamedArrays
     _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
 
 Multiply the selected elements of each shocked variable in `data` by the shock's
-`scale`, in place. `data` should start as a copy of the baseline. Warns if any
+`scale`, in place. Errors if a variable is shocked more than once. Warns if any
 selected element is endogenous, since shocking it only changes the solver's
 starting guess.
 """
 function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
+    shocked = [shock.parameter for shock in shocks]
+    repeated = unique(filter(p -> count(==(p), shocked) > 1, shocked))
+    isempty(repeated) ||
+        throw(ArgumentError("Each variable can only be shocked once per run; repeated: $(join(repeated, ", "))"))
+
     for shock in shocks
         haskey(data, shock.parameter) ||
             throw(ArgumentError("`$(shock.parameter)` is not in the model data"))
@@ -21,6 +26,8 @@ function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
 
         # Variables with no dimensions (e.g. "pfactwld")
         if target isa Real
+            (shock.selection == () && scale isa Real) ||
+                throw(ArgumentError("`$(shock.parameter)` has no dimensions: use selection () and a number for scale"))
             get(fixed, shock.parameter, false) ||
                 @warn "`$(shock.parameter)` is endogenous: this shock only changes the starting guess"
             data[shock.parameter] = target * scale
@@ -28,21 +35,7 @@ function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
         end
 
         nd = ndims(target)
-
-        # Turn the selection into a tuple with one entry per dimension
         sel = shock.selection
-        if !(sel isa Tuple)
-            if nd == 1
-                sel = (isnothing(sel) ? Colon() : sel,)
-            elseif nd == 2
-                sel = (isnothing(sel) ? Colon() : sel,
-                       scale isa NamedArray ? names(scale, 2) : Colon())
-            elseif isnothing(sel)
-                sel = ntuple(_ -> Colon(), nd)
-            else
-                throw(ArgumentError("`$(shock.parameter)` has $nd dimensions: give `selection` as a tuple with one entry per dimension"))
-            end
-        end
         length(sel) == nd ||
             throw(ArgumentError("`$(shock.parameter)` has $nd dimensions but the selection has $(length(sel)) entries"))
 
@@ -50,13 +43,15 @@ function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
         idx = ntuple(d -> sel[d] isa Colon ? names(target, d) :
                           sel[d] isa String ? [sel[d]] : collect(sel[d]), nd)
 
-        # Match a NamedArray scale to the selection by name; check a plain array's shape
+        # A NamedArray scale must name exactly the selected elements in every dimension
         if scale isa NamedArray
             ndims(scale) == nd ||
                 throw(ArgumentError("`scale` for `$(shock.parameter)` needs $nd dimensions, got $(ndims(scale))"))
+            for d in 1:nd
+                Set(names(scale, d)) == Set(idx[d]) ||
+                    throw(ArgumentError("`scale` names in dimension $d do not match the selection for `$(shock.parameter)`: expected $(idx[d]), got $(names(scale, d))"))
+            end
             scale = Array(scale[idx...])
-        elseif scale isa AbstractArray && !(ndims(scale) in (1, nd))
-            throw(ArgumentError("`scale` for `$(shock.parameter)` needs 1 or $nd dimensions, got $(ndims(scale))"))
         end
 
         # Warn if any selected element exists (not NaN) but is endogenous
