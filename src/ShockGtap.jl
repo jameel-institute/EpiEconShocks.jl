@@ -7,60 +7,92 @@ using NamedArrays
 """
     _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
 
-Multiply the selected elements of each shocked variable in `data` by the shock's
-`scale`, in place. Errors if a variable is shocked more than once. Warns if any
-selected element is endogenous, since shocking it only changes the solver's
-starting guess.
+Apply shocks in place to a copy of the model's `data` and closure `fixed`. For each
+shock, check exogeneity (and the balance of any swap), update `fixed` for swaps,
+then multiply the selected elements by the shock's `scale`.
 """
 function _apply_shocks!(data, fixed, shocks::Vector{ParameterShock})
-    shocked = [shock.parameter for shock in shocks]
-    repeated = unique(filter(p -> count(==(p), shocked) > 1, shocked))
+    used = vcat([shock.parameter for shock in shocks],
+                [shock.swap_with[1] for shock in shocks if !isnothing(shock.swap_with)])
+    repeated = unique(filter(p -> count(==(p), used) > 1, used))
     isempty(repeated) ||
-        throw(ArgumentError("Each variable can only be shocked once per run; repeated: $(join(repeated, ", "))"))
+        throw(ArgumentError("Each variable can appear only once per run (as a shocked variable or a swap partner); repeated: $(join(repeated, ", "))"))
+
+    # One vector of names per dimension, from a selection tuple
+    names_per_dim(t, sel, var) = begin
+        length(sel) == ndims(t) ||
+            throw(ArgumentError("`$var` has $(ndims(t)) dimensions but the selection has $(length(sel)) entries"))
+        ntuple(d -> sel[d] isa Colon ? names(t, d) : sel[d] isa String ? [sel[d]] : collect(sel[d]), ndims(t))
+    end
+
+    # Selected elements that exist in the model (NaN marks elements removed from it)
+    existing(var, sel) = begin
+        haskey(data, var) || throw(ArgumentError("`$var` is not in the model data"))
+        t = data[var]
+        if t isa Real
+            sel == () || throw(ArgumentError("`$var` has no dimensions: use selection ()"))
+            return [()]
+        end
+        elems = sel isa Tuple ? vec(collect(Iterators.product(names_per_dim(t, sel, var)...))) : collect(sel)
+        all(e -> length(e) == ndims(t), elems) ||
+            throw(ArgumentError("Every element listed for `$var` needs $(ndims(t)) names"))
+        filter(e -> !isnan(t[e...]), elems)
+    end
+
+    is_exogenous(var, e) = begin
+        f = get(fixed, var, false)
+        f isa Bool ? f : f[e...]
+    end
+
+    set_exogenous!(var, e, value) = begin
+        t = data[var]
+        if t isa Real
+            fixed[var] = value
+        else
+            haskey(fixed, var) || (fixed[var] = NamedArray(falses(size(t)), Tuple(names(t))))
+            fixed[var][e...] = value
+        end
+    end
 
     for shock in shocks
-        haskey(data, shock.parameter) ||
-            throw(ArgumentError("`$(shock.parameter)` is not in the model data"))
-        target = data[shock.parameter]
-        scale = shock.scale
+        var = shock.parameter
+        targets = existing(var, shock.selection)
 
-        # Variables with no dimensions (e.g. "pfactwld")
+        if isnothing(shock.swap_with)
+            all(e -> is_exogenous(var, e), targets) ||
+                throw(ArgumentError("Some selected elements of `$var` are endogenous: give `swap_with` to make them exogenous"))
+        else
+            partner, partner_sel = shock.swap_with
+            freed = existing(partner, partner_sel)
+            any(e -> is_exogenous(var, e), targets) &&
+                throw(ArgumentError("Some selected elements of `$var` are already exogenous: shock them without `swap_with`"))
+            all(e -> is_exogenous(partner, e), freed) ||
+                throw(ArgumentError("Some selected elements of `$partner` are already endogenous, so they cannot be swapped in"))
+            length(targets) == length(freed) ||
+                throw(ArgumentError("Unbalanced swap: $(length(targets)) elements of `$var` made exogenous but $(length(freed)) elements of `$partner` made endogenous"))
+            foreach(e -> set_exogenous!(var, e, true), targets)
+            foreach(e -> set_exogenous!(partner, e, false), freed)
+        end
+
+        target = data[var]
+        scale = shock.scale
         if target isa Real
-            (shock.selection == () && scale isa Real) ||
-                throw(ArgumentError("`$(shock.parameter)` has no dimensions: use selection () and a number for scale"))
-            get(fixed, shock.parameter, false) ||
-                @warn "`$(shock.parameter)` is endogenous: this shock only changes the starting guess"
-            data[shock.parameter] = target * scale
+            scale isa Real ||
+                throw(ArgumentError("`$var` has no dimensions: `scale` must be a number"))
+            data[var] = target * scale
             continue
         end
 
-        nd = ndims(target)
-        sel = shock.selection
-        length(sel) == nd ||
-            throw(ArgumentError("`$(shock.parameter)` has $nd dimensions but the selection has $(length(sel)) entries"))
-
-        # Replace `:` and single names with explicit vectors of names
-        idx = ntuple(d -> sel[d] isa Colon ? names(target, d) :
-                          sel[d] isa String ? [sel[d]] : collect(sel[d]), nd)
-
-        # A NamedArray scale must name exactly the selected elements in every dimension
+        idx = names_per_dim(target, shock.selection, var)
         if scale isa NamedArray
-            ndims(scale) == nd ||
-                throw(ArgumentError("`scale` for `$(shock.parameter)` needs $nd dimensions, got $(ndims(scale))"))
-            for d in 1:nd
+            ndims(scale) == ndims(target) ||
+                throw(ArgumentError("`scale` for `$var` needs $(ndims(target)) dimensions, got $(ndims(scale))"))
+            for d in 1:ndims(target)
                 Set(names(scale, d)) == Set(idx[d]) ||
-                    throw(ArgumentError("`scale` names in dimension $d do not match the selection for `$(shock.parameter)`: expected $(idx[d]), got $(names(scale, d))"))
+                    throw(ArgumentError("`scale` names in dimension $d do not match the selection for `$var`: expected $(idx[d]), got $(names(scale, d))"))
             end
             scale = Array(scale[idx...])
         end
-
-        # Warn if any selected element exists (not NaN) but is endogenous
-        exogenous = get(fixed, shock.parameter, false)
-        exogenous = exogenous isa Bool ? exogenous : exogenous[idx...]
-        if !all(exogenous .| isnan.(target[idx...]))
-            @warn "Some selected elements of `$(shock.parameter)` are endogenous: shocking them only changes the solver's starting guess"
-        end
-
         target[idx...] .= target[idx...] .* scale
     end
 end
